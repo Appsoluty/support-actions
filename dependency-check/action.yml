@@ -1,0 +1,62 @@
+name: Support dashboard dependency check
+description: Finds outdated and vulnerable dependencies and reports them to the Appsoluty support dashboard.
+inputs:
+  dashboard-url:
+    description: Base URL of the support dashboard
+    default: https://support.appsoluty.com
+  working-directory:
+    description: Directory that contains the project (for monorepos)
+    default: .
+runs:
+  using: composite
+  steps:
+    - id: detect
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        found=()
+        [ -f gradlew ] && found+=(gradle)
+        [ -f composer.json ] && found+=(composer)
+        [ -f package.json ] && [ ! -f pubspec.yaml ] && found+=(npm)
+        [ -f pubspec.yaml ] && found+=(pub)
+        [ -n "$(find . -maxdepth 4 \( -name '*.csproj' -o -name '*.sln' \) -not -path '*/node_modules/*' | head -1)" ] && found+=(nuget)
+        { [ -f requirements.txt ] || [ -f pyproject.toml ]; } && found+=(pypi)
+        list=$(IFS=,; echo "${found[*]}")
+        echo "Detected: ${list:-nothing}"
+        echo "ecosystems=$list" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+    - if: contains(steps.detect.outputs.ecosystems, 'gradle')
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: 21
+    - if: contains(steps.detect.outputs.ecosystems, 'composer')
+      uses: shivammathur/setup-php@v2
+      with:
+        php-version: '8.3'
+        tools: composer
+    - if: contains(steps.detect.outputs.ecosystems, 'pub')
+      uses: subosito/flutter-action@v2
+      with:
+        channel: stable
+        cache: true
+    - if: contains(steps.detect.outputs.ecosystems, 'nuget')
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: |
+          8.0.x
+          9.0.x
+    - if: contains(steps.detect.outputs.ecosystems, 'pypi')
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        DASHBOARD_URL: ${{ inputs.dashboard-url }}
+        ECOSYSTEMS: ${{ steps.detect.outputs.ecosystems }}
+      run: node "${{ github.action_path }}/check.mjs"

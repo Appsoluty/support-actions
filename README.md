@@ -1,0 +1,64 @@
+# appsoluty/support-actions
+
+Reusable GitHub Actions for the Appsoluty support dashboard. This folder is
+meant to be published as its own **public** repository, `appsoluty/support-actions`
+(public so that client-owned organizations can call it; it contains no secrets),
+tagged `v1`.
+
+## What it does
+
+`dependency-check` detects the stack, finds outdated direct dependencies and
+known vulnerabilities, and posts the result to the dashboard.
+
+| Stack | Outdated | Notes |
+|---|---|---|
+| Gradle (KMP, Android) | gradle-versions-plugin (applied via init script, nothing to add to the build) | pre-releases ignored |
+| Composer (Laravel) | `composer outdated --direct` | |
+| npm / pnpm (React Native, Node) | `npm outdated` / `pnpm outdated` | |
+| Flutter | `flutter pub outdated` | |
+| .NET | `dotnet list package --outdated` | |
+| Python | `pip list --outdated`, filtered to declared packages | |
+| All | OSV-Scanner for known vulnerabilities | |
+
+iOS-only CocoaPods / Swift Package Manager dependencies are not checked yet
+(they need a macOS runner).
+
+The report is authenticated with the job's GitHub OIDC token (`id-token: write`),
+so repositories need no secret. The dashboard only accepts repositories that
+are linked to an app.
+
+## Use in a repository
+
+```yaml
+# .github/workflows/support-dashboard.yml
+name: Support dashboard · dependency check
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  check:
+    uses: appsoluty/support-actions/.github/workflows/dependency-check.yml@v1
+```
+
+## Publish
+
+```bash
+cd github/support-actions
+git init && git add . && git commit -m "Dependency check v1"
+git remote add origin git@github.com:appsoluty/support-actions.git
+git push -u origin main && git tag v1 && git push origin v1
+```
+
+Set `GITHUB_WORKFLOW_REF_PREFIX=appsoluty/support-actions/.github/workflows/dependency-check.yml@`
+on the dashboard to accept reports only from this workflow.
+
+## Test locally
+
+```bash
+node --test dependency-check/check.test.mjs
+DRY_RUN=1 ECOSYSTEMS=npm node dependency-check/check.mjs   # inside a project folder
+```

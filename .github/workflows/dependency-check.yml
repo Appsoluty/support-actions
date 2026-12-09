@@ -1,0 +1,27 @@
+# Reusable workflow. Each project repository calls it with a few lines, see
+# "Add a repository" on the dashboard's Dependencies page.
+name: Support dashboard · dependency check
+
+on:
+  workflow_call:
+    inputs:
+      dashboard-url:
+        type: string
+        default: https://support.appsoluty.com
+      working-directory:
+        type: string
+        default: .
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: appsoluty/support-actions/dependency-check@v1
+        with:
+          dashboard-url: ${{ inputs.dashboard-url }}
+          working-directory: ${{ inputs.working-directory }}
