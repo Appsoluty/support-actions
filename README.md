@@ -44,14 +44,17 @@ jobs:
     uses: appsoluty/support-actions/.github/workflows/dependency-check.yml@v1
 ```
 
-## Publish
+## Releasing a change
+
+Client repositories use `@v1`, so a compatible fix ships by moving the tag:
 
 ```bash
-cd github/support-actions
-git init && git add . && git commit -m "Dependency check v1"
-git remote add origin git@github.com:appsoluty/support-actions.git
-git push -u origin main && git tag v1 && git push origin v1
+node --test dependency-check/check.test.mjs
+git commit -am "Describe the change" && git push
+git tag -f v1 && git push -f origin v1
 ```
+
+For a breaking change, tag `v2` instead and update the workflow snippet in the dashboard.
 
 Set `GITHUB_WORKFLOW_REF_PREFIX=appsoluty/support-actions/.github/workflows/dependency-check.yml@`
 on the dashboard to accept reports only from this workflow.
