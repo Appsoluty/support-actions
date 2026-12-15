@@ -12,7 +12,7 @@ known vulnerabilities, and posts the result to the dashboard.
 
 | Stack | Outdated | Notes |
 |---|---|---|
-| Gradle (KMP, Android) | gradle-versions-plugin (applied via init script, nothing to add to the build) | pre-releases ignored |
+| Gradle (KMP, Android) | `gradle/*.versions.toml` checked against Maven Central, Google Maven and the Gradle Plugin Portal; without a version catalog, gradle-versions-plugin (applied via init script) | pre-releases ignored unless already used |
 | Composer (Laravel) | `composer outdated --direct` | |
 | npm / pnpm (React Native, Node) | `npm outdated` / `pnpm outdated` | |
 | Flutter | `flutter pub outdated` | |
@@ -22,6 +22,8 @@ known vulnerabilities, and posts the result to the dashboard.
 
 iOS-only CocoaPods / Swift Package Manager dependencies are not checked yet
 (they need a macOS runner).
+
+Every run lists what to update in the job log and on the run's summary page.
 
 The report is authenticated with the job's GitHub OIDC token (`id-token: write`),
 so repositories need no secret. The dashboard only accepts repositories that

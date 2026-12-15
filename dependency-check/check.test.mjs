@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  checkCatalogEntries,
+  compareVersions,
   declaredPythonPackages,
+  latestVersion,
+  parseCatalog,
   mergeFindings,
   parseComposer,
   parseGradle,
@@ -139,4 +143,63 @@ test("merge attaches advisories and adds vulnerable packages that are not outdat
     updateType: "major",
     vulnerability: { id: "CVE-2", severity: "critical", summary: "y" },
   });
+});
+
+test("version catalog: libraries and plugins with refs, inline and string notation", () => {
+  const toml = `
+[versions]
+kotlin = "2.1.0"
+ktor = "3.0.1"
+agp = { strictly = "8.7.2" }
+dynamic = "1.+"
+
+[libraries]
+ktor-core = { module = "io.ktor:ktor-client-core", version.ref = "ktor" } # comment
+ktor-okhttp = { group = "io.ktor", name = "ktor-client-okhttp", version = { ref = "ktor" } }
+"coil" = "io.coil-kt.coil3:coil-compose:3.0.4"
+compose-bom = { module = "androidx.compose:compose-bom", version = "2024.10.00" }
+bom-managed = { module = "androidx.compose.ui:ui" }
+dyn = { module = "x.y:z", version.ref = "dynamic" }
+
+[plugins]
+kotlinMultiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
+androidApplication = { id = "com.android.application", version.ref = "agp" }
+
+[bundles]
+ktor = ["ktor-core", "ktor-okhttp"]
+`;
+  assert.deepEqual(
+    parseCatalog(toml).map((e) => `${e.name}@${e.current}${e.plugin ? " (plugin)" : ""}`),
+    [
+      "io.ktor:ktor-client-core@3.0.1",
+      "io.ktor:ktor-client-okhttp@3.0.1",
+      "io.coil-kt.coil3:coil-compose@3.0.4",
+      "androidx.compose:compose-bom@2024.10.00",
+      "org.jetbrains.kotlin.multiplatform@2.1.0 (plugin)",
+      "com.android.application@8.7.2 (plugin)",
+    ],
+  );
+});
+
+test("versions: releases beat pre-releases, stable only unless already on a pre-release", () => {
+  assert.equal(compareVersions("1.10.0", "1.9.9"), 1);
+  assert.equal(compareVersions("1.8.0", "1.8.0-beta01"), 1);
+  assert.equal(compareVersions("2.1.0", "2.1"), 0);
+  assert.equal(latestVersion("2.1.0", ["2.1.0", "2.1.20", "2.2.0-Beta1", "2.1.21-RC"]), "2.1.20");
+  assert.equal(latestVersion("1.8.0-alpha02", ["1.8.0-alpha02", "1.8.0-beta01", "1.7.3"]), "1.8.0-beta01");
+});
+
+test("catalog entries are compared with the published versions", async () => {
+  const published = { "io.ktor:ktor-client-core": ["3.0.1", "3.1.0", "3.2.0-eap-1"], "a:b": ["1.0.0"] };
+  const result = await checkCatalogEntries(
+    [
+      { name: "io.ktor:ktor-client-core", group: "io.ktor", artifact: "ktor-client-core", current: "3.0.1" },
+      { name: "a:b", group: "a", artifact: "b", current: "1.0.0" },
+      { name: "private:lib", group: "private", artifact: "lib", current: "1.0.0" },
+    ],
+    async (g, a) => published[`${g}:${a}`] ?? [],
+  );
+  assert.deepEqual(result.outdated, [{ name: "io.ktor:ktor-client-core", ecosystem: "gradle", current: "3.0.1", latest: "3.1.0", updateType: "minor" }]);
+  assert.equal(result.upToDate, 1);
+  assert.deepEqual(result.unknown, ["private:lib"]);
 });

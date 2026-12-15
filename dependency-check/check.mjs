@@ -10,7 +10,7 @@
 //   ACTIONS_ID_TOKEN_*   provided by GitHub when the job has id-token: write
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -192,6 +192,156 @@ export function mergeFindings(outdated, advisories) {
   return items;
 }
 
+// --- Gradle version catalogs ----------------------------------------------------------
+// KMP and modern Android projects declare dependencies in gradle/libs.versions.toml.
+// Reading the catalog and asking the Maven repositories directly is faster and more
+// complete than gradle-versions-plugin, which misses Kotlin Multiplatform source sets.
+
+/** Parses one TOML value: string, inline table (dotted keys allowed) or anything else as raw text. */
+function tomlValue(src, i = 0) {
+  while (src[i] === " " || src[i] === "\t") i++;
+  if (src[i] === '"' || src[i] === "'") {
+    const q = src[i];
+    let j = i + 1;
+    let out = "";
+    while (j < src.length && src[j] !== q) {
+      if (q === '"' && src[j] === "\\") j++;
+      out += src[j++];
+    }
+    return [out, j + 1];
+  }
+  if (src[i] === "{") {
+    const table = {};
+    i++;
+    for (;;) {
+      while (/[\s,]/.test(src[i] ?? "")) i++;
+      if (i >= src.length || src[i] === "}") return [table, i + 1];
+      const key = src.slice(i).match(/^("[^"]*"|[\w.-]+)\s*=/);
+      if (!key) return [table, src.length];
+      i += key[0].length;
+      const [value, next] = tomlValue(src, i);
+      table[key[1].replace(/"/g, "")] = value;
+      i = next;
+    }
+  }
+  const raw = src.slice(i).match(/^[^,}#]*/)[0];
+  return [raw.trim(), i + raw.length];
+}
+
+/** Libraries and plugins of a version catalog, with their resolved versions. */
+export function parseCatalog(text) {
+  const sections = { versions: {}, libraries: {}, plugins: {} };
+  let section = null;
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const header = line.match(/^\[([\w.-]+)\]/);
+    if (header) {
+      section = header[1] in sections ? header[1] : null;
+      continue;
+    }
+    if (!section) continue;
+    const key = line.match(/^("[^"]*"|[\w.-]+)\s*=/);
+    if (!key) continue;
+    sections[section][key[1].replace(/"/g, "")] = tomlValue(line, key[0].length)[0];
+  }
+
+  const plain = (v) => (typeof v === "string" ? v : v && (v.require ?? v.strictly ?? v.prefer));
+  const versionOf = (spec) => {
+    if (typeof spec !== "object" || !spec) return undefined;
+    const ref = spec["version.ref"] ?? spec.version?.ref;
+    return plain(ref ? sections.versions[ref] : spec.version);
+  };
+  // Ranges, dynamic versions and properties cannot be compared.
+  const usable = (v) => typeof v === "string" && /^v?\d/.test(v) && !/[[\]()+$,]/.test(v);
+
+  const entries = [];
+  for (const spec of Object.values(sections.libraries)) {
+    let group, artifact, version;
+    if (typeof spec === "string") [group, artifact, version] = spec.split(":");
+    else if (spec.module) [group, artifact] = String(spec.module).split(":");
+    else ({ group, name: artifact } = spec);
+    version ??= versionOf(spec);
+    if (group && artifact && usable(version)) entries.push({ name: `${group}:${artifact}`, group, artifact, current: version });
+  }
+  for (const spec of Object.values(sections.plugins)) {
+    let id, version;
+    if (typeof spec === "string") [id, version] = spec.split(":");
+    else ({ id } = spec);
+    version ??= versionOf(spec);
+    if (id && usable(version)) entries.push({ name: id, group: id, artifact: `${id}.gradle.plugin`, current: version, plugin: true });
+  }
+  // The same library can be listed under several aliases.
+  return [...new Map(entries.map((e) => [`${e.name}@${e.current}`, e])).values()];
+}
+
+const PRE_RELEASE = /(alpha|beta|rc|cr\d|-m\d|\.m\d|eap|dev|snapshot|preview|milestone)/i;
+
+function versionKey(v) {
+  const m = String(v).match(/^v?(\d+(?:\.\d+)*)(.*)$/);
+  return m ? { nums: m[1].split(".").map(Number), qualifier: m[2].replace(/^[-.]/, "") } : undefined;
+}
+
+/** Maven-style comparison: numbers first, a release beats its own pre-releases. */
+export function compareVersions(a, b) {
+  const x = versionKey(a);
+  const y = versionKey(b);
+  if (!x || !y) return String(a).localeCompare(String(b), undefined, { numeric: true });
+  for (let i = 0; i < Math.max(x.nums.length, y.nums.length); i++) {
+    const d = (x.nums[i] ?? 0) - (y.nums[i] ?? 0);
+    if (d) return Math.sign(d);
+  }
+  if (!x.qualifier !== !y.qualifier) return x.qualifier ? -1 : 1;
+  return Math.sign(x.qualifier.localeCompare(y.qualifier, undefined, { numeric: true }));
+}
+
+/** Newest version worth suggesting: stable only, unless the project already uses a pre-release. */
+export function latestVersion(current, candidates) {
+  const allowPre = PRE_RELEASE.test(current);
+  const pool = candidates.filter((v) => versionKey(v) && (allowPre || !PRE_RELEASE.test(v)));
+  return pool.sort(compareVersions).at(-1);
+}
+
+const MAVEN_REPOS = ["https://repo1.maven.org/maven2", "https://dl.google.com/dl/android/maven2", "https://plugins.gradle.org/m2"];
+
+async function publishedVersions(group, artifact) {
+  const file = `${group.replaceAll(".", "/")}/${artifact}/maven-metadata.xml`;
+  const bodies = await Promise.all(
+    MAVEN_REPOS.map((repo) =>
+      fetch(`${repo}/${file}`, { signal: AbortSignal.timeout(20_000) })
+        .then((r) => (r.ok ? r.text() : ""))
+        .catch(() => ""),
+    ),
+  );
+  return [...new Set(bodies.flatMap((xml) => [...xml.matchAll(/<version>([^<]+)<\/version>/g)].map((m) => m[1].trim())))];
+}
+
+export async function checkCatalogEntries(entries, lookup = publishedVersions) {
+  const outdated = [];
+  const unknown = [];
+  let upToDate = 0;
+  for (let i = 0; i < entries.length; i += 8) {
+    await Promise.all(
+      entries.slice(i, i + 8).map(async (e) => {
+        const latest = latestVersion(e.current, await lookup(e.group, e.artifact));
+        if (!latest) return unknown.push(e.name);
+        if (compareVersions(latest, e.current) > 0)
+          outdated.push({ name: e.name, ecosystem: "gradle", current: e.current, latest, updateType: updateType(e.current, latest) });
+        else upToDate++;
+      }),
+    );
+  }
+  return { outdated: outdated.sort((a, b) => a.name.localeCompare(b.name)), upToDate, unknown };
+}
+
+function versionCatalogs() {
+  const dir = "gradle";
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((f) => f.endsWith(".versions.toml"))
+    .map((f) => path.join(dir, f));
+}
+
 // --- Running the tools ----------------------------------------------------------------
 
 function run(cmd, args, { allowFailure = false, cwd = process.cwd() } = {}) {
@@ -223,7 +373,15 @@ rootProject {
 `;
 
 const checks = {
-  gradle() {
+  async gradle() {
+    const catalogs = versionCatalogs();
+    if (catalogs.length) {
+      const entries = catalogs.flatMap((file) => parseCatalog(readFileSync(file, "utf8")));
+      console.log(`Version catalog: ${catalogs.join(", ")} (${entries.length} libraries and plugins)`);
+      const result = await checkCatalogEntries(entries);
+      if (result.unknown.length) console.log(`Not found in Maven Central, Google or the Gradle Plugin Portal: ${result.unknown.join(", ")}`);
+      return result;
+    }
     const init = path.join(mkdtempSync(path.join(tmpdir(), "deps-")), "versions.gradle");
     writeFileSync(init, GRADLE_INIT);
     run("./gradlew", ["--init-script", init, "dependencyUpdates", "-DoutputFormatter=json", "-DoutputDir=build/support-dashboard", "-q", "--no-daemon"]);
@@ -285,6 +443,35 @@ async function oidcToken(audience) {
   return (await response.json()).value;
 }
 
+/** Readable list in the job log and, on GitHub, on the run's summary page. */
+function summarize(report) {
+  const rank = { major: 0, minor: 1, patch: 2 };
+  const items = [...report.items].sort(
+    (a, b) => !!b.vulnerability - !!a.vulnerability || rank[a.updateType] - rank[b.updateType] || a.name.localeCompare(b.name),
+  );
+  const advisory = (i) => (i.vulnerability ? `${i.vulnerability.severity}: ${i.vulnerability.id}` : "");
+  console.log(`\n${items.length} to update, ${report.upToDate} up to date`);
+  for (const i of items) console.log(`  ${i.name}  ${i.current} → ${i.latest}  (${[i.updateType, advisory(i)].filter(Boolean).join(", ")})`);
+
+  const file = process.env.GITHUB_STEP_SUMMARY;
+  if (!file) return;
+  const md = [
+    "## Dependency check",
+    "",
+    items.length ? `**${items.length} to update**, ${report.upToDate} up to date.` : `Everything is up to date (${report.upToDate} packages).`,
+    "",
+  ];
+  if (items.length)
+    md.push(
+      "| Package | Current | Latest | Update | Advisory |",
+      "|---|---|---|---|---|",
+      ...items.map((i) => `| \`${i.name}\` | ${i.current} | ${i.latest} | ${i.updateType} | ${advisory(i)} |`),
+      "",
+    );
+  if (report.error) md.push("> [!WARNING]", ...report.error.split("\n").map((l) => `> ${l}`), "");
+  appendFileSync(file, md.join("\n") + "\n");
+}
+
 async function main() {
   const dashboard = (process.env.DASHBOARD_URL ?? "https://support.appsoluty.com").replace(/\/$/, "");
   const ecosystems = (process.env.ECOSYSTEMS ?? "").split(",").map((e) => e.trim()).filter(Boolean);
@@ -297,7 +484,7 @@ async function main() {
     if (!checks[ecosystem]) continue;
     console.log(`::group::${ecosystem}`);
     try {
-      const result = checks[ecosystem]();
+      const result = await checks[ecosystem]();
       outdated = outdated.concat(result.outdated);
       upToDate += result.upToDate;
       succeeded++;
@@ -323,6 +510,7 @@ async function main() {
     items: mergeFindings(outdated, advisories),
   };
   if (!ecosystems.length) report.error = "No supported dependency manifest found";
+  summarize(report);
 
   if (process.env.DRY_RUN) {
     console.log(JSON.stringify(report, null, 2));
